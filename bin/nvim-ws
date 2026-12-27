@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Entry point for the Neovim workspace server (lua/custom/my/workspaces).
+#
+#   nvim-ws            attach, starting the server if it isn't running
+#   nvim-ws FILE...    open FILE(s) in their workspace, then attach
+#
+# Inside a Neovim terminal ($NVIM is set) files are sent to that server and
+# nothing is attached.
+
+set -euo pipefail
+
+sock=${NVIM_WS_SOCK:-/tmp/nvim.sock}
+pending=$sock.pending
+
+server_alive() {
+  if command -v socat >/dev/null 2>&1; then
+    socat -u /dev/null "UNIX-CONNECT:$1" >/dev/null 2>&1
+  else
+    nvim --server "$1" --remote-expr 1 </dev/null >/dev/null 2>&1
+  fi
+}
+
+# Queue files for the server to open once a UI attaches (see config.lua). Fails
+# without queueing if a path contains a tab or newline, the queue's delimiters.
+queue_files() {
+  local cwd=$1 f line
+  shift
+  case $cwd in *$'\t'* | *$'\n'*) return 1 ;; esac
+  line=$cwd
+  for f in "$@"; do
+    f=$(realpath -m -- "$f")
+    case $f in *$'\t'* | *$'\n'*) return 1 ;; esac
+    line+=$'\t'$f
+  done
+  printf '%s\n' "$line" >>"$pending"
+}
+
+# Hand files to the server, along with the directory they were given from.
+open_files() {
+  local addr=$1 cwd=$2
+  shift 2
+  local list=() f
+  for f in "$@"; do
+    f=$(realpath -m -- "$f")
+    list+=("'${f//\'/\'\'}'")
+  done
+  local joined
+  printf -v joined '%s,' "${list[@]}"
+  nvim --server "$addr" --remote-expr \
+    "luaeval('require(\"custom.my.workspaces\").open_files(_A[1], _A[2])', [[${joined%,}], '${cwd//\'/\'\'}'])" \
+    </dev/null >/dev/null 2>&1
+}
+
+if [[ -n ${NVIM:-} ]]; then
+  if (($# == 0)); then
+    echo "nvim-ws: already inside Neovim; pass files to open them in that server" >&2
+    exit 1
+  fi
+  open_files "$NVIM" "$PWD" "$@"
+  exit 0
+fi
+
+if [[ ! -t 0 || ! -t 1 ]]; then
+  exec nvim "$@"
+fi
+
+if ! server_alive "$sock"; then
+  rm -f -- "$sock" "$pending"
+  setsid -f nvim --headless --listen "$sock" </dev/null >/dev/null 2>&1
+  ready=
+  for _ in $(seq 500); do
+    if server_alive "$sock"; then
+      ready=1
+      break
+    fi
+    sleep 0.01
+  done
+  [[ -n $ready ]] || {
+    echo "nvim-ws: server failed to start on $sock" >&2
+    exit 1
+  }
+fi
+
+if (($# > 0)); then
+  queue_files "$PWD" "$@" || open_files "$sock" "$PWD" "$@"
+fi
+
+exec nvim --server "$sock" --remote-ui
